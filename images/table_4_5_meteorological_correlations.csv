@@ -1,0 +1,4 @@
+Sensor,Ref-Temp (Pearson),Ref-Temp (Spearman),Ref-RH (Pearson),Ref-RH (Spearman),Sensor-Temp (Pearson),Sensor-Temp (Spearman),Sensor-RH (Pearson),Sensor-RH (Spearman),N
+AVO_001_PM2.5,0.170,0.208,-0.366,-0.102,0.089,-0.011,-0.281,0.066,8546
+AVO_002_PM2.5,0.272,0.397,-0.429,-0.208,0.197,0.165,-0.349,-0.033,6023
+AVO_003_PM2.5,0.170,0.208,-0.366,-0.102,0.100,0.005,-0.293,0.051,8546
