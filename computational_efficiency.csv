@@ -1,0 +1,4 @@
+Model,Training Time (min),Inference Time (ms/sample),Memory (MB),Parameters
+LSTM,0.2,0.98,-182.0,17473
+Transformer,0.5,1.071,-53.0,50721
+Hybrid (LSTM+Transformer),0.8,1.113,-226.0,65537

@@ -1,0 +1,4 @@
+Model,Parameters,Epochs,Training Time (min),Inference Time (ms/sample),Model Size (MB)
+LSTM,17473,44,28.6,29.6,0.23
+LSTM+TRANSFORMER,65537,73,66.9,32.193,0.91
+TRANSFORMER,50721,52,39.0,32.462,0.69
