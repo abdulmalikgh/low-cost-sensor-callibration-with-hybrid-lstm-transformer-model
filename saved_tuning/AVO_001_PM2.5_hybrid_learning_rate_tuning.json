@@ -1,0 +1,26 @@
+{
+  "0.001": {
+    "val_r2": 0.978464611135022,
+    "val_rmse": 6.673975991098512,
+    "val_mae": 3.3524795061225294,
+    "epochs": 41,
+    "best_epoch": 26,
+    "convergence_stable": true
+  },
+  "0.0001": {
+    "val_r2": 0.9752057645548657,
+    "val_rmse": 7.1611643560479665,
+    "val_mae": 3.5388571176678507,
+    "epochs": 64,
+    "best_epoch": 49,
+    "convergence_stable": true
+  },
+  "1e-05": {
+    "val_r2": 0.9650345807201217,
+    "val_rmse": 8.504086148591895,
+    "val_mae": 4.056354960654861,
+    "epochs": 143,
+    "best_epoch": 128,
+    "convergence_stable": false
+  }
+}
