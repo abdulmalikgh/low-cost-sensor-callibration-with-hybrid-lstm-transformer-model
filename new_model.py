@@ -16,6 +16,7 @@ import xgboost as xgb
 import tensorflow as tf
 from tensorflow import keras
 from tensorflow.keras import layers, Sequential
+import matplotlib.pyplot as plt
 
 import warnings
 warnings.filterwarnings('ignore')
@@ -28,19 +29,6 @@ np.random.seed(SEED)
 tf.random.set_seed(SEED)
 
 tf.config.experimental.enable_op_determinism()
-
-def positional_encoding(sequence_length: int, model_dim: int) -> tf.Tensor:
-    """Generate sinusoidal positional encoding (fixed, non-trainable)."""
-    pos = tf.range(sequence_length, dtype=tf.float32)[:, tf.newaxis]
-    i = tf.range(model_dim, dtype=tf.float32)[tf.newaxis, :]
-    angle_rates = 1 / tf.pow(10000.0, (2 * (i // 2)) / tf.cast(model_dim, tf.float32))
-
-    angle_rads = pos * angle_rates
-    sines = tf.sin(angle_rads[:, 0::2])
-    cosines = tf.cos(angle_rads[:, 1::2])
-
-    pos_encoding = tf.concat([sines, cosines], axis=-1)
-    return tf.cast(pos_encoding, tf.float32)
 # ============================================================================
 # REGIME-BASED CALIBRATOR
 # ============================================================================
@@ -115,6 +103,7 @@ class RegimeBasedCalibrator:
 TARGET_COL = "FEM_T640_PM2.5"
 DATETIME_COL = "datetime"
 BATCH_SIZE = 32
+SEQ_LENGTH = 24  # For sequence models
 
 def load_and_clean(data_path: Path) -> pd.DataFrame:
     df = pd.read_excel(data_path)
@@ -154,11 +143,11 @@ def create_features(df: pd.DataFrame, sensor: str) -> Tuple[pd.DataFrame, List[s
 # ============================================================================
 def build_lstm_model(input_shape: tuple) -> keras.Model:
     model = keras.Sequential([
-        layers.LSTM(128, input_shape=input_shape),
-        layers.Dropout(0.4),
+        layers.LSTM(64, input_shape=input_shape),
+        layers.Dropout(0.3),
         layers.Dense(1)
     ])
-    model.compile(loss="mse", optimizer="adam")
+    model.compile(optimizer=keras.optimizers.Adam(), loss="mse")
     return model
 
 def build_transformer_model(input_shape: tuple, model_dim: int = 32, num_heads: int = 4, num_layers: int = 2, dropout: float = 0.1) -> keras.Model:
@@ -167,16 +156,78 @@ def build_transformer_model(input_shape: tuple, model_dim: int = 32, num_heads: 
     x = layers.Dense(model_dim)(inputs)
     for _ in range(num_layers):
         attn_out = layers.MultiHeadAttention(num_heads=num_heads, key_dim=model_dim, dropout=dropout)(x, x)
-        x = layers.LayerNormalization(epsilon=1e-2)(x + attn_out)
+        x = layers.LayerNormalization(epsilon=1e-6)(x + attn_out)
         ffn = layers.Dense(model_dim * 4, activation="relu")(x)
         ffn = layers.Dropout(dropout)(ffn)
         ffn = layers.Dense(model_dim)(ffn)
-        x = layers.LayerNormalization(epsilon=1e-3)(x + ffn)
+        x = layers.LayerNormalization(epsilon=1e-6)(x + ffn)
     x = x[:, -1, :]
     outputs = layers.Dense(1)(x)
     model = keras.Model(inputs, outputs)
     model.compile(optimizer=keras.optimizers.Adam(), loss="mse")
     return model
+
+def build_cnn_model(input_shape: tuple) -> tf.keras.Model:
+    model = Sequential([
+        layers.Input(shape=input_shape),
+        layers.Permute((2, 1)),
+        layers.Conv1D(filters=64, kernel_size=2),
+        layers.ReLU(),
+        layers.Flatten(),
+        layers.Dense(1)
+    ])
+    model.compile(optimizer=keras.optimizers.Adam(), loss="mse")
+    return model
+
+# def build_cnn_lstm_hybrid_model(input_shape: tuple, model_dim: int = 32, num_heads: int = 4, num_layers: int = 1, dropout: float = 0.1) -> keras.Model:
+#     sequence_length, num_features = input_shape
+#     inputs = keras.Input(shape=input_shape)
+#     t = layers.Dense(model_dim)(inputs)
+#     positions = tf.range(start=0, limit=sequence_length, delta=1)
+#     position_embedding = layers.Embedding(input_dim=sequence_length, output_dim=model_dim)(positions)
+#     t = t + position_embedding
+#     for _ in range(num_layers):
+#         attn_out = layers.MultiHeadAttention(num_heads=num_heads, key_dim=model_dim // num_heads, dropout=dropout)(t, t)
+#         t = layers.LayerNormalization(epsilon=1e-6)(t + attn_out)
+#         ffn = layers.Dense(model_dim * 4, activation="relu")(t)
+#         ffn = layers.Dropout(dropout)(ffn)
+#         ffn = layers.Dense(model_dim)(ffn)
+#         t = layers.LayerNormalization(epsilon=1e-6)(t + ffn)
+#     t = layers.GlobalAveragePooling1D()(t)
+#     l = layers.LSTM(64, return_sequences=True)(inputs)
+#     l = layers.LSTM(32)(l)
+#     combined = layers.concatenate([t, l])
+#     x = layers.Dense(32, activation="relu")(combined)
+#     x = layers.Dropout(dropout)(x)
+#     outputs = layers.Dense(1)(x)
+#     model = keras.Model(inputs, outputs)
+#     model.compile(optimizer=keras.optimizers.Adam(), loss="mse")
+#     return model
+
+def build_hybrid_lstm_transformer_model(input_shape: tuple, model_dim: int = 32, num_heads: int = 4, num_layers: int = 2, lstm_units: int = 64, dropout: float = 0.1) -> keras.Model:
+    sequence_length, num_features = input_shape
+    inputs = keras.Input(shape=input_shape)
+    x = layers.Dense(model_dim)(inputs)
+    positions = tf.range(start=0, limit=sequence_length, delta=1)
+    position_embedding = layers.Embedding(input_dim=sequence_length, output_dim=model_dim)(positions)
+    x = x + position_embedding
+    for _ in range(num_layers):
+        attn_out = layers.MultiHeadAttention(num_heads=num_heads, key_dim=max(1, model_dim // num_heads), dropout=dropout)(x, x)
+        x = layers.LayerNormalization(epsilon=1e-6)(x + attn_out)
+        ffn = layers.Dense(model_dim * 4, activation="relu")(x)
+        ffn = layers.Dropout(dropout)(ffn)
+        ffn = layers.Dense(model_dim)(ffn)
+        x = layers.LayerNormalization(epsilon=1e-6)(x + ffn)
+    transformer_out = x[:, -1, :]
+    lstm_out = layers.Bidirectional(layers.LSTM(lstm_units, return_sequences=False))(inputs)
+    combined = layers.Concatenate()([transformer_out, lstm_out])
+    combined = layers.Dropout(dropout)(combined)
+    combined = layers.Dense(model_dim, activation="relu")(combined)
+    outputs = layers.Dense(1)(combined)
+    model = keras.Model(inputs, outputs)
+    model.compile(optimizer=keras.optimizers.Adam(learning_rate=0.0001), loss="mse")
+    return model
+
 
 def build_hybrid_lstm_transformer_model(input_shape: tuple,
                                                model_dim: int = 32,
@@ -233,49 +284,11 @@ def build_hybrid_lstm_transformer_model(input_shape: tuple,
     model.compile(optimizer=keras.optimizers.Adam(learning_rate=0.0001), loss="mse")
     return model
 
-
-def build_cnn_model(input_shape: tuple) -> tf.keras.Model:
-    model = Sequential([
-        layers.Input(shape=input_shape),
-        layers.Permute((2, 1)),
-        layers.Conv1D(filters=64, kernel_size=2),
-        layers.ReLU(),
-        layers.Flatten(),
-        layers.Dense(1)
-    ])
-    model.compile(optimizer='adam', loss='mse')
-    return model
-
-def build_cnn_lstm_hybrid_model(input_shape: tuple, model_dim: int = 32, num_heads: int = 4, num_layers: int = 1, dropout: float = 0.1) -> keras.Model:
-    sequence_length, num_features = input_shape
-    inputs = keras.Input(shape=input_shape)
-    t = layers.Dense(model_dim)(inputs)
-    positions = tf.range(start=0, limit=sequence_length, delta=1)
-    position_embedding = layers.Embedding(input_dim=sequence_length, output_dim=model_dim)(positions)
-    t = t + position_embedding
-    for _ in range(num_layers):
-        attn_out = layers.MultiHeadAttention(num_heads=num_heads, key_dim=model_dim // num_heads, dropout=dropout)(t, t)
-        t = layers.LayerNormalization(epsilon=1e-6)(t + attn_out)
-        ffn = layers.Dense(model_dim * 4, activation="relu")(t)
-        ffn = layers.Dropout(dropout)(ffn)
-        ffn = layers.Dense(model_dim)(ffn)
-        t = layers.LayerNormalization(epsilon=1e-6)(t + ffn)
-    t = layers.GlobalAveragePooling1D()(t)
-    l = layers.LSTM(64, return_sequences=True)(inputs)
-    l = layers.LSTM(32)(l)
-    combined = layers.concatenate([t, l])
-    x = layers.Dense(32, activation="relu")(combined)
-    x = layers.Dropout(dropout)(x)
-    outputs = layers.Dense(1)(x)
-    model = keras.Model(inputs, outputs)
-    model.compile(optimizer=keras.optimizers.AdamW(learning_rate=0.001, weight_decay=0.01), loss="mse", metrics=['mae'])
-    return model
-
 # ============================================================================
 # TRADITIONAL ML MODELS
 # ============================================================================
 def build_random_forest_model():
-    return RandomForestRegressor(n_estimators=100, max_depth=15, random_state=SEED, n_jobs=1)
+    return RandomForestRegressor(n_estimators=100, max_depth=10, random_state=SEED, n_jobs=1)
 
 def build_svm_model():
     return SVR(kernel='rbf', C=1.0, gamma='scale')
@@ -284,7 +297,7 @@ def build_mlr_model():
     return MLR()
 
 def build_xgboost_model():
-    return xgb.XGBRegressor(n_estimators=100, max_depth=6, learning_rate=0.4, random_state=SEED, n_jobs=1)
+    return xgb.XGBRegressor(n_estimators=100, max_depth=5, learning_rate=0.1, random_state=SEED, n_jobs=1)
 
 def run_calibration_pipeline(
     data_path: Path,
@@ -292,7 +305,8 @@ def run_calibration_pipeline(
     model_type: Literal[
         "lstm", "transformer", "lstm_transformer",
         "cnn", "cnn_lstm", "rf", "svm", "mlr", "xgboost", "lstm_xgb"
-    ] = "lstm_transformer"
+    ] = "lstm_transformer",
+    return_predictions: bool = False
 ):
     df = load_and_clean(data_path)
     dfc, features = create_features(df, sensor)
@@ -371,22 +385,20 @@ def run_calibration_pipeline(
 
     # === LSTM + XGBoost hybrid ===
     elif is_lstm_xgb_hybrid:
-        seq_length = 24
-
-        def create_sequences(X, seq_length):
+        def create_sequences(X, SEQ_LENGTH):
             seqs = []
             for i in range(len(X)):
-                if i < seq_length:
-                    seq = np.repeat(X[0:1], seq_length, axis=0)
+                if i < SEQ_LENGTH:
+                    seq = np.repeat(X[0:1], SEQ_LENGTH, axis=0)
                     seq[-i-1:] = X[:i+1]
                 else:
-                    seq = X[i-seq_length+1:i+1]
+                    seq = X[i-SEQ_LENGTH+1:i+1]
                 seqs.append(seq)
             return np.array(seqs)
 
-        X_train_3d = create_sequences(X_train_scaled, seq_length)
-        X_val_3d = create_sequences(X_val_scaled, seq_length)
-        X_test_3d = create_sequences(X_test_scaled, seq_length)
+        X_train_3d = create_sequences(X_train_scaled, SEQ_LENGTH)
+        X_val_3d = create_sequences(X_val_scaled, SEQ_LENGTH)
+        X_test_3d = create_sequences(X_test_scaled, SEQ_LENGTH)
 
         X_train_2d, X_val_2d, X_test_2d = X_train_scaled, X_val_scaled, X_test_scaled
 
@@ -402,22 +414,21 @@ def run_calibration_pipeline(
 
     # === Deep learning models ===
     else:
-        seq_length = 24
 
-        def create_sequences(X, seq_length):
+        def create_sequences(X, SEQ_LENGTH):
             seqs = []
             for i in range(len(X)):
-                if i < seq_length:
-                    seq = np.repeat(X[0:1], seq_length, axis=0)
+                if i < SEQ_LENGTH:
+                    seq = np.repeat(X[0:1], SEQ_LENGTH, axis=0)
                     seq[-i-1:] = X[:i+1]
                 else:
-                    seq = X[i-seq_length+1:i+1]
+                    seq = X[i-SEQ_LENGTH+1:i+1]
                 seqs.append(seq)
             return np.array(seqs)
 
-        X_train_final = create_sequences(X_train_scaled, seq_length)
-        X_val_final = create_sequences(X_val_scaled, seq_length)
-        X_test_final = create_sequences(X_test_scaled, seq_length)
+        X_train_final = create_sequences(X_train_scaled, SEQ_LENGTH)
+        X_val_final = create_sequences(X_val_scaled, SEQ_LENGTH)
+        X_test_final = create_sequences(X_test_scaled, SEQ_LENGTH)
 
         if model_type == "lstm":
             model = build_lstm_model(X_train_final.shape[1:])
@@ -466,16 +477,412 @@ def run_calibration_pipeline(
         'test': calc(y_test_true, y_test_pred)
     }
 
+    if return_predictions:
+        predictions = {
+            "train": {"y_true": y_train_true.flatten(), "y_pred": y_train_pred.flatten()},
+            "val": {"y_true": y_val_true.flatten(), "y_pred": y_val_pred.flatten()},
+            "test": {"y_true": y_test_true.flatten(), "y_pred": y_test_pred.flatten()}
+        }
+        return model, history, metrics, predictions
+
     return model, history, metrics
+
+
+# =======================================================================================
+# PLOTTING FUNCTIONS
+# =======================================================================================
+def plot_single_learning_curve(history, sensor: str, model_type: str, test_metrics: tuple,
+                                output_dir: str = "images/learning_curves"):
+    """
+    Plot and save learning curve for a single model immediately after training.
+
+    Args:
+        history: Training history from model.fit()
+        sensor: Sensor name
+        model_type: Model type
+        test_metrics: (r2, rmse, mae) tuple for test set
+        output_dir: Directory to save plots
+    """
+    Path(output_dir).mkdir(parents=True, exist_ok=True)
+
+    plt.rcParams['font.size'] = 10
+    plt.rcParams['axes.labelsize'] = 11
+    plt.rcParams['axes.titlesize'] = 12
+
+    fig, ax = plt.subplots(1, 1, figsize=(8, 6))
+
+    epochs = range(1, len(history.history['loss']) + 1)
+    train_loss = history.history['loss']
+    val_loss = history.history['val_loss']
+
+    # Plot with log scale
+    ax.plot(epochs, train_loss, '-', linewidth=1.5, label='Training', color='#2E86AB')
+    ax.plot(epochs, val_loss, '--', linewidth=1.5, label='Validation', color='#A23B72')
+
+    # Mark early stopping point
+    best_epoch = np.argmin(val_loss) + 1
+    ax.axvline(x=best_epoch, color='gray', linestyle=':', linewidth=1, alpha=0.7)
+    ax.plot(best_epoch, val_loss[best_epoch-1], 'r*', markersize=10)
+
+    ax.set_yscale('log')
+    ax.set_xlabel('Epoch', fontsize=11)
+    ax.set_ylabel('MSE Loss (log scale)', fontsize=11)
+    ax.set_title(f'{sensor} - {model_type.upper().replace("_", "-")}\nTest R²={test_metrics[0]:.4f}, RMSE={test_metrics[1]:.2f}',
+                fontsize=12, fontweight='bold')
+    ax.grid(True, alpha=0.3)
+    ax.legend(loc='upper right')
+
+    # Add convergence info
+    ax.text(0.98, 0.05, f'Best: Epoch {best_epoch}',
+           transform=ax.transAxes, fontsize=9,
+           va='bottom', ha='right', style='italic',
+           bbox=dict(boxstyle='round,pad=0.3', facecolor='lightyellow', alpha=0.8))
+
+    plt.tight_layout()
+    output_path = f"{output_dir}/{sensor}_{model_type}_learning_curve.png"
+    plt.savefig(output_path, dpi=300, bbox_inches='tight')
+    print(f"   ✓ Saved learning curve to {output_path}")
+    plt.close()
+
+
+def plot_single_temporal_analysis(predictions: dict, sensor: str, model_type: str, test_metrics: tuple,
+                                  start_idx: int = 1000, window_hours: int = 168,
+                                  output_dir: str = "images/temporal_analysis"):
+    """
+    Plot temporal analysis for a single model immediately after training.
+
+    Args:
+        predictions: Dictionary with 'test' containing 'y_true' and 'y_pred'
+        sensor: Sensor name
+        model_type: Model type
+        test_metrics: (r2, rmse, mae) tuple for test set
+        start_idx: Starting index in test set
+        window_hours: Length of window to display
+        output_dir: Directory to save plots
+    """
+    Path(output_dir).mkdir(parents=True, exist_ok=True)
+
+    plt.rcParams['font.size'] = 10
+    plt.rcParams['axes.labelsize'] = 11
+    plt.rcParams['axes.titlesize'] = 12
+
+    y_true = predictions['test']['y_true']
+    y_pred = predictions['test']['y_pred']
+
+    # Create time index
+    hours = np.arange(len(y_true))
+
+    # Extract window
+    end_idx = min(start_idx + window_hours, len(y_true))
+    window_slice = slice(start_idx, end_idx)
+    hours_window = hours[window_slice] - hours[start_idx]
+    y_true_window = y_true[window_slice]
+    y_pred_window = y_pred[window_slice]
+
+    fig, axes = plt.subplots(2, 1, figsize=(12, 8))
+
+    # Panel A: Time series overlay
+    ax = axes[0]
+    ax.plot(hours_window, y_true_window, 'k-', linewidth=2, label='Reference', zorder=10)
+    ax.plot(hours_window, y_pred_window, '-', linewidth=1.5, alpha=0.8,
+           label=f'{model_type.upper().replace("_", "-")} (R²={test_metrics[0]:.3f})', color='#2E86AB')
+
+    ax.set_ylabel('PM2.5 (μg/m³)', fontsize=11)
+    ax.set_xlabel('Hour', fontsize=11)
+    ax.set_title(f'{sensor} - {model_type.upper().replace("_", "-")} Temporal Analysis',
+                fontsize=12, fontweight='bold')
+    ax.legend(loc='best', framealpha=0.95)
+    ax.grid(True, alpha=0.3)
+
+    # Panel B: Absolute error
+    ax = axes[1]
+    abs_error = np.abs(y_true_window - y_pred_window)
+    ax.plot(hours_window, abs_error, '-', linewidth=1.5, alpha=0.8, color='#F77F00')
+
+    mean_error = np.mean(abs_error)
+    ax.axhline(y=mean_error, color='red', linestyle=':', linewidth=1,
+              label=f'Mean Error: {mean_error:.2f} μg/m³')
+
+    ax.set_ylabel('Absolute Error (μg/m³)', fontsize=11)
+    ax.set_xlabel('Hour', fontsize=11)
+    ax.legend(loc='best', framealpha=0.95)
+    ax.grid(True, alpha=0.3)
+
+    plt.tight_layout()
+    output_path = f"{output_dir}/{sensor}_{model_type}_temporal_analysis.png"
+    plt.savefig(output_path, dpi=300, bbox_inches='tight')
+    print(f"   ✓ Saved temporal analysis to {output_path}")
+    plt.close()
 
 
 # =======================================================================================
 # MAIN: Test all sensors and models (no saving/loading)
 # =======================================================================================
+def plot_learning_curves(data_path: Path, sensors: List[str], models: List[str], output_path: str = "figure_4_11_learning_curves.png"):
+    """
+    Generate Figure 4.11: Learning curves for LSTM, Transformer, and CNN-LSTM
+    
+    Args:
+        data_path: Path to data file
+        sensors: List of sensor names
+        models: List of model names (should be ['lstm', 'transformer', 'cnn_lstm'])
+        output_path: Where to save the figure
+    """
+    # Smaller font sizes
+    plt.rcParams['font.size'] = 8
+    plt.rcParams['axes.labelsize'] = 9
+    plt.rcParams['axes.titlesize'] = 10
+    plt.rcParams['xtick.labelsize'] = 8
+    plt.rcParams['ytick.labelsize'] = 8
+    plt.rcParams['legend.fontsize'] = 7
+    
+    n_sensors = len(sensors)
+    n_models = len(models)
+
+    fig, axes = plt.subplots(n_models, n_sensors, figsize=(12, 10))
+
+    # Handle different subplot array dimensions
+    if n_models == 1 and n_sensors == 1:
+        axes = np.array([[axes]])
+    elif n_models == 1:
+        axes = axes.reshape(1, -1)
+    elif n_sensors == 1:
+        axes = axes.reshape(-1, 1)
+
+    panel_labels = [['(a)', '(b)', '(c)'],
+                   ['(d)', '(e)', '(f)'],
+                   ['(g)', '(h)', '(i)']]
+
+    for row_idx, model_type in enumerate(models):
+        for col_idx, sensor in enumerate(sensors):
+            ax = axes[row_idx, col_idx]
+            
+            print(f"Training {model_type} for {sensor} to get learning curves...")
+
+            # Run training to get history
+            model, history, metrics = run_calibration_pipeline(
+                data_path, sensor, model_type=model_type
+            )
+            
+            if history is not None:
+                epochs = range(1, len(history.history['loss']) + 1)
+                train_loss = history.history['loss']
+                val_loss = history.history['val_loss']
+                
+                # Plot with log scale for better visualization
+                ax.plot(epochs, train_loss, '-', linewidth=1.5, label='Training', color='#2E86AB')
+                ax.plot(epochs, val_loss, '--', linewidth=1.5, label='Validation', color='#A23B72')
+                
+                # Mark early stopping point
+                best_epoch = np.argmin(val_loss) + 1
+                ax.axvline(x=best_epoch, color='gray', linestyle=':', linewidth=1, alpha=0.7)
+                ax.plot(best_epoch, val_loss[best_epoch-1], 'r*', markersize=8)
+                
+                ax.set_yscale('log')
+                ax.set_xlabel('Epoch', fontsize=9)
+                ax.set_ylabel('MSE Loss (log scale)', fontsize=9)
+                ax.grid(True, alpha=0.3, linewidth=0.5)
+                
+                # Title removed per user request
+                # if row_idx == 0:
+                #     ax.set_title(f'{sensor}', fontsize=10, fontweight='bold')
+                
+                # Model name on left column
+                if col_idx == 0:
+                    ax.text(-0.25, 0.5, model_type.upper().replace('_', '-'), 
+                           transform=ax.transAxes, fontsize=10, fontweight='bold',
+                           rotation=90, va='center', ha='center')
+                
+                # Panel label
+                ax.text(0.02, 0.98, panel_labels[row_idx][col_idx], 
+                       transform=ax.transAxes, fontsize=11, fontweight='bold',
+                       va='top', ha='left',
+                       bbox=dict(boxstyle='round,pad=0.3', facecolor='white', alpha=0.8))
+                
+                # Legend only on first subplot
+                if row_idx == 0 and col_idx == 0:
+                    ax.legend(loc='upper right', framealpha=0.9, fontsize=7)
+                
+                # Add convergence info
+                ax.text(0.98, 0.05, f'Best: Epoch {best_epoch}', 
+                       transform=ax.transAxes, fontsize=7,
+                       va='bottom', ha='right', style='italic',
+                       bbox=dict(boxstyle='round,pad=0.3', facecolor='lightyellow', alpha=0.7))
+            else:
+                ax.text(0.5, 0.5, 'No history available\n(Traditional ML model)', 
+                       transform=ax.transAxes, ha='center', va='center', fontsize=8)
+                ax.set_xlabel('Epoch', fontsize=9)
+                ax.set_ylabel('Loss', fontsize=9)
+    
+    plt.tight_layout()
+    plt.savefig(output_path, dpi=300, bbox_inches='tight')
+    print(f"\n✓ Saved learning curves to {output_path}")
+    plt.close()
+    
+    # Reset font sizes
+    plt.rcParams['font.size'] = 10
+    plt.rcParams['axes.labelsize'] = 11
+    plt.rcParams['axes.titlesize'] = 12
+
+
+def plot_temporal_analysis(data_path: Path, sensor: str, models: List[str], 
+                          start_idx: int = 1000, window_hours: int = 168,
+                          zoom_start: int = 72, zoom_hours: int = 24,
+                          output_path: str = "figure_4_12_temporal_analysis.png"):
+    """
+    Generate Figure 4.12: Temporal sequence analysis with three panels
+    
+    Args:
+        data_path: Path to data file
+        sensor: Sensor to analyze
+        models: List of model names (should be ['lstm', 'transformer', 'cnn_lstm'])
+        start_idx: Starting index in test set
+        window_hours: Length of window to display (default 168 = 7 days)
+        zoom_start: Hour offset for zoom panel
+        zoom_hours: Hours to show in zoom (default 24)
+        output_path: Where to save the figure
+    """
+    # Smaller font sizes
+    plt.rcParams['font.size'] = 8
+    plt.rcParams['axes.labelsize'] = 9
+    plt.rcParams['axes.titlesize'] = 10
+    plt.rcParams['xtick.labelsize'] = 8
+    plt.rcParams['ytick.labelsize'] = 8
+    plt.rcParams['legend.fontsize'] = 8
+    
+    # Collect predictions from all models
+    predictions_data = {}
+    
+    print(f"\nGenerating predictions for temporal analysis ({sensor})...")
+    for model_type in models:
+        print(f"  Running {model_type}...")
+        result = run_calibration_pipeline(data_path, sensor, model_type=model_type, 
+                                         return_predictions=True)
+        _, _, metrics, predictions = result
+        predictions_data[model_type] = {
+            'y_true': predictions['test']['y_true'],
+            'y_pred': predictions['test']['y_pred'],
+            'metrics': metrics['test']
+        }
+    
+    # Use first model's true values (they're all the same)
+    y_true = predictions_data[models[0]]['y_true']
+    
+    # Create time index (assuming hourly data)
+    hours = np.arange(len(y_true))
+    
+    # Extract window for plotting
+    end_idx = min(start_idx + window_hours, len(y_true))
+    window_slice = slice(start_idx, end_idx)
+    hours_window = hours[window_slice] - hours[start_idx]
+    y_true_window = y_true[window_slice]
+    
+    # Model colors
+    colors = {'lstm': '#2E86AB', 'transformer': '#F77F00', 'cnn_lstm': '#06A77D'}
+    
+    fig, axes = plt.subplots(3, 1, figsize=(12, 10))
+    
+    # Panel A: Time series overlay
+    ax = axes[0]
+    ax.plot(hours_window, y_true_window, 'k-', linewidth=2, label='Reference', zorder=10)
+    
+    for model_type in models:
+        y_pred = predictions_data[model_type]['y_pred'][window_slice]
+        r2, rmse, mae = predictions_data[model_type]['metrics']
+        label = f'{model_type.upper().replace("_", "-")} (R²={r2:.3f}, RMSE={rmse:.2f})'
+        ax.plot(hours_window, y_pred, '-', linewidth=1.5, alpha=0.8, 
+               label=label, color=colors[model_type])
+    
+    ax.set_ylabel('PM2.5 (μg/m³)', fontsize=9)
+    ax.set_xlabel('Hour', fontsize=9)
+    ax.legend(loc='best', framealpha=0.95, fontsize=8)
+    ax.grid(True, alpha=0.3, linewidth=0.5)
+    
+    # Panel label
+    ax.text(0.01, 0.98, '(a)', transform=ax.transAxes, fontsize=12, fontweight='bold',
+           va='top', ha='left', bbox=dict(boxstyle='round,pad=0.3', facecolor='white', alpha=0.9))
+    
+    # Highlight pollution episode if exists
+    high_pollution = y_true_window > 40
+    if np.any(high_pollution):
+        ax.axhspan(40, y_true_window.max(), alpha=0.1, color='red', zorder=0)
+        ax.text(0.99, 0.98, 'Pollution Episode\n(PM2.5 > 40 μg/m³)', 
+               transform=ax.transAxes, fontsize=7, va='top', ha='right',
+               bbox=dict(boxstyle='round,pad=0.3', facecolor='mistyrose', alpha=0.8))
+    
+    # Panel B: Absolute error time series
+    ax = axes[1]
+    
+    for model_type in models:
+        y_pred = predictions_data[model_type]['y_pred'][window_slice]
+        abs_error = np.abs(y_true_window - y_pred)
+        ax.plot(hours_window, abs_error, '-', linewidth=1.5, alpha=0.8,
+               label=model_type.upper().replace("_", "-"), color=colors[model_type])
+    
+    ax.set_ylabel('Absolute Error (μg/m³)', fontsize=9)
+    ax.set_xlabel('Hour', fontsize=9)
+    ax.legend(loc='best', framealpha=0.95, fontsize=8)
+    ax.grid(True, alpha=0.3, linewidth=0.5)
+    
+    # Panel label
+    ax.text(0.01, 0.98, '(b)', transform=ax.transAxes, fontsize=12, fontweight='bold',
+           va='top', ha='left', bbox=dict(boxstyle='round,pad=0.3', facecolor='white', alpha=0.9))
+    
+    # Add mean error lines
+    for model_type in models:
+        y_pred = predictions_data[model_type]['y_pred'][window_slice]
+        mean_error = np.mean(np.abs(y_true_window - y_pred))
+        ax.axhline(y=mean_error, color=colors[model_type], linestyle=':', 
+                  linewidth=1, alpha=0.5)
+    
+    # Panel C: Zoomed view
+    ax = axes[2]
+    zoom_slice = slice(start_idx + zoom_start, start_idx + zoom_start + zoom_hours)
+    hours_zoom = hours[zoom_slice] - hours[start_idx + zoom_start]
+    y_true_zoom = y_true[zoom_slice]
+    
+    ax.plot(hours_zoom, y_true_zoom, 'ko-', linewidth=2.5, markersize=4, 
+           label='Reference', zorder=10)
+    
+    for model_type in models:
+        y_pred = predictions_data[model_type]['y_pred'][zoom_slice]
+        ax.plot(hours_zoom, y_pred, 'o-', linewidth=1.5, markersize=3, alpha=0.8,
+               label=model_type.upper().replace("_", "-"), color=colors[model_type])
+    
+    ax.set_ylabel('PM2.5 (μg/m³)', fontsize=9)
+    ax.set_xlabel('Hour (Relative to Zoom Start)', fontsize=9)
+    ax.legend(loc='best', framealpha=0.95, fontsize=8)
+    ax.grid(True, alpha=0.3, linewidth=0.5)
+    
+    # Panel label
+    ax.text(0.01, 0.98, '(c)', transform=ax.transAxes, fontsize=12, fontweight='bold',
+           va='top', ha='left', bbox=dict(boxstyle='round,pad=0.3', facecolor='white', alpha=0.9))
+    
+    # Highlight rapid changes
+    if len(y_true_zoom) > 1:
+        rate_of_change = np.abs(np.diff(y_true_zoom))
+        max_change_idx = np.argmax(rate_of_change)
+        if rate_of_change[max_change_idx] > 5:
+            ax.axvspan(max_change_idx, max_change_idx+1, alpha=0.15, 
+                      color='orange', zorder=0)
+            ax.text(0.99, 0.02, f'Max change:\n{rate_of_change[max_change_idx]:.1f} μg/m³/hr', 
+                   transform=ax.transAxes, fontsize=7, va='bottom', ha='right',
+                   bbox=dict(boxstyle='round,pad=0.3', facecolor='moccasin', alpha=0.8))
+    
+    plt.tight_layout()
+    plt.savefig(output_path, dpi=300, bbox_inches='tight')
+    print(f"✓ Saved temporal analysis to {output_path}")
+    plt.close()
+    
+    # Reset font sizes
+    plt.rcParams['font.size'] = 10
+    plt.rcParams['axes.labelsize'] = 11
+    plt.rcParams['axes.titlesize'] = 12
+
 if __name__ == "__main__":
     data_path = Path('./data/afriset_12_months_data.xlsx')
     sensors = ["AVO_001_PM2.5", "AVO_002_PM2.5", "AVO_003_PM2.5"]
-    model_types = [ 'lstm_transformer']  # You can add more models here
+    model_types = ["lstm_transformer"]  # You can add more models here
     #"rf", 'svm', 'mlr', 'xgboost', 'transformer', 'lstm', 'lstm_transformer'
     print("🚀 Training and evaluating models (no saving or loading)...")
 
@@ -492,6 +899,17 @@ if __name__ == "__main__":
             print(f"✅ TRAIN: R²={metrics['train'][0]:.4f}, RMSE={metrics['train'][1]:.4f}, MAE={metrics['train'][2]:.4f}")
             print(f"✅ VAL:   R²={metrics['val'][0]:.4f}, RMSE={metrics['val'][1]:.4f}, MAE={metrics['val'][2]:.4f}")
             print(f"✅ TEST:  R²={metrics['test'][0]:.4f}, RMSE={metrics['test'][1]:.4f}, MAE={metrics['test'][2]:.4f}")
+
+            # Generate plots immediately after training if it's a deep learning model
+            if model_type in ['lstm', 'transformer', 'cnn_lstm', 'lstm_transformer'] and history is not None:
+                print(f"\n📊 Generating learning curve for {model_type}...")
+                plot_single_learning_curve(history, sensor, model_type, metrics['test'])
+
+                # Generate temporal analysis for this model
+                print(f"📊 Generating temporal analysis for {model_type}...")
+                result = run_calibration_pipeline(data_path, sensor, model_type=model_type, return_predictions=True)
+                _, _, _, predictions = result
+                plot_single_temporal_analysis(predictions, sensor, model_type, metrics['test'])
 
             sensor_results[model_type] = metrics
 
@@ -526,5 +944,6 @@ if __name__ == "__main__":
                 best_overall = (sensor, model_name)
                 best_r2 = metrics['test'][0]
     print(f"{best_overall[1].upper()} on {best_overall[0]} (R² = {best_r2:.4f})")
+
 
 
